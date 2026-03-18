@@ -23,6 +23,7 @@ import re
 import os
 
 from cs336_alignment.drgrpo_grader import extract_answer as orig_extract_answer
+from transformers import AutoTokenizer
 
 def extract_answer_robust(passage: str) -> str:
     # 先尝试标准方法
@@ -79,19 +80,36 @@ def parse_math_dataset(parquet_path, output_dir):
                 f.write(json.dumps(data) + '\n')
         print(f"✓ Saved {split_name}.jsonl: {len(split_df)} examples")
 
-    # Save SFT format
+    # 将train数据转换成SFT格式，输出到sft.jsonl
+    # 由于使用的是4090，所以要限制context_length为512，这样才能使得micro_batch为4
+    max_length = 512
+    filtered_count = 0
+    kept_count = 0
+
+    tokenizer =  AutoTokenizer.from_pretrained("Qwen/Qwen2.5-Math-1.5B")
     sft_output_file = os.path.join(output_dir, 'sft.jsonl')
     r1_zero_prompt_template = "A conversation between User and Assistant. The User asks a question, and the Assistant solves it. The Assistant first thinks about the reasoning process in the mind and then provides the User with the answer. The reasoning process is enclosed within <think> </think> and answer is enclosed within <answer> </answer> tags, respectively, i.e., <think> reasoning process here </think> <answer> answer here </answer>.\nUser: {question}\nAssistant: <think>"
     with open(sft_output_file, 'w') as f:
         for _, row in train_df.iterrows():
             prompt = r1_zero_prompt_template.format(question=row['problem'])
             answer = extract_answer_robust(str(row['solution']))
-            output_text = row['solution'] + '</think><answer>' + answer + '</answer>'
-            data = {
-                'input': prompt,
-                'output': output_text
-            }
-            f.write(json.dumps(data) + '\n')
+            output_text = row['solution'] + '</think> <answer>' + answer + '</answer>'
+
+            # 计算token长度
+            prompt_len = len(tokenizer.encode(prompt, add_special_tokens=False))
+            output_len = len(tokenizer.encode(output_text, add_special_tokens=False))
+            total_len = prompt_len + output_len
+            if total_len <= max_length:
+                data = {
+                    'input': prompt,
+                    'output': output_text
+                }
+                f.write(json.dumps(data) + '\n')
+                kept_count += 1
+            else:
+                filtered_count += 1
+    
+    print(f"保留样本: {kept_count}, 过滤样本: {filtered_count}, 过滤率: {filtered_count/(kept_count+filtered_count):.2%}")
     print(f"✓ Saved sft.jsonl: {len(train_df)} examples")
 
 if __name__ == '__main__':
