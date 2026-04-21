@@ -1,6 +1,9 @@
 import json
 import os
+import random
 from typing import Callable, List
+from git import Tuple
+import numpy as np
 import torch
 import argparse
 from transformers import PreTrainedTokenizer, AutoTokenizer, PreTrainedModel, AutoModelForCausalLM
@@ -11,7 +14,7 @@ from tqdm import tqdm
 
 def load_math_problems_answers(split='validation', data_dir='data/MATH'):
     """
-    Helper function to load MATH problems.
+    单条数据格式为： {"problem": ..., "answer": ..., "level": ..., "type": ...}
     
     Args:
         split: 'train' or 'validation'
@@ -27,7 +30,7 @@ def load_math_problems_answers(split='validation', data_dir='data/MATH'):
             problems.append(json.loads(line))
     return problems
 
-def load_sft_data(num_entries=7500, data_dir='data/MATH'):
+def load_sft_data(num_entries=7500, data_path='data/MATH/sft.jsonl'):
     """
     Helper function to load MATH problems.
     
@@ -38,9 +41,8 @@ def load_sft_data(num_entries=7500, data_dir='data/MATH'):
     Returns:
         List of problem dictionaries
     """
-    filepath = os.path.join(data_dir, f'sft.jsonl')
     problems = []
-    with open(filepath, 'r') as f:
+    with open(data_path, 'r') as f:
         for line in f:
             problems.append(json.loads(line))
     return problems[:num_entries]
@@ -254,7 +256,7 @@ def evaluate_vllm(
     eval_sampling_params: SamplingParams,
     save_eval_results: bool = False,
     save_path: str = 'eval_results.jsonl'
-) -> None:
+) -> Tuple[float, float]:
     """
     Evaluate a language model on a list of prompts,
     compute evaluation metrics, and serialize results to disk.
@@ -287,90 +289,86 @@ def evaluate_vllm(
     answer_correct_ratio = answer_correct_count / len(prompts)
     return format_correct_ratio, answer_correct_ratio
 
-def log_generations(model: PreTrainedModel,
-                    tokenizer: PreTrainedTokenizer, 
+def log_generations(model_for_eval: LLM,
                     eval_dataset: List[dict],
-                    epoch_iter: int,
+                    train_step: int,
                     args: argparse.Namespace) -> None:
     """
     Generate responses from the model and log them alongside the prompts.
     """
+    eval_dataset = random.sample(eval_dataset, 32) # 采样32个问题进行日志记录
+    # 由于eval dataset中的problem是原始的，所以需要用r1_zero_prompt_template对每个problem进行加工
     r1_zero_prompt_template = "A conversation between User and Assistant. The User asks a question, and the Assistant solves it. The Assistant first thinks about the reasoning process in the mind and then provides the User with the answer. The reasoning process is enclosed within <think> </think> and answer is enclosed within <answer> </answer> tags, respectively, i.e., <think> reasoning process here </think> <answer> answer here </answer>.\nUser: {question}\nAssistant: <think>"
-    # 构造得到 r1_zero_like_prompt
-    problems_prompts = [r1_zero_prompt_template.format(question=problem_answer['problem']) 
-                        for problem_answer in eval_dataset]
+    prompts = [r1_zero_prompt_template.format(question=item['problem']) 
+                        for item in eval_dataset]
     # 构造 ground_truth，和sft_dataset中的格式一样，都是一个字符串，包含了完整的思考过程和答案
-    ground_truth = [problem_answer['solution'] + '</think> <answer>' + problem_answer['answer'] + '</answer>'
-                    for problem_answer in eval_dataset]
+    ground_truth = [item['solution'] + '</think> <answer>' + item['answer'] + '</answer>'
+                    for item in eval_dataset]
     
-    log_item_list = []
+    sample_params = SamplingParams(
+        temperature=1.0,
+        seed=args.seed,
+        stop=["</answer>"],
+        include_stop_str_in_output=True
+    )
+    _, response, _ = sample_responses(
+        vllm_model=model_for_eval,
+        prompts=prompts,
+        ground_truth=ground_truth,
+        sampling_params=sample_params
+    )
 
-    total_response_len = 0
-    correct_response_count = 0
-    correct_response_len = 0
-    incorrect_response_count = 0
-    incorrect_response_len = 0
-    for i, prompt in enumerate(tqdm(problems_prompts, desc="log_generations")): # 只查看前32条的效果
-        inputs = tokenizer(prompt, 
-                              return_tensors='pt').to(model.device)
-        prompt_len = inputs['input_ids'].shape[-1]
-        output_ids = model.generate(**inputs, 
-                                    pad_token_id=tokenizer.eos_token_id,)[0][prompt_len:] #[0]表示取出生成的那个序列，返回一维的tensor，[prompt_len:]表示切掉prompt部分 
-        output_text = tokenizer.decode(output_ids, skip_special_tokens=True)
-        metrics = r1_zero_reward_fn(output_text, ground_truth[i])
-        
-        # The average token entropy of the response.
-        tokenized_data = tokenize_prompt_and_output(
-            prompt_strs=[prompt],
-            output_strs=[ground_truth[i]],
-            tokenizer=tokenizer
-        )
-        token_entropy = get_response_log_probs(
-            model=model,
-            input_ids=tokenized_data['input_ids'].to(model.device),
-            labels=tokenized_data['labels'].to(model.device),
-            return_token_entropy=True
-        )['token_entropy'][0] # 只有一条数据
-        response_mask = tokenized_data['response_mask'][0] # # 只有一条数据
-        token_entropy_response = token_entropy * response_mask.to(model.device) # 将response部分的token_entropy保留下来，prompt部分的token_entropy置为0
-        mean_token_entroy = torch.mean(token_entropy_response).item() # 计算response部分的平均token_entropy
-
-        # 按照metric来计算response长度
-        total_response_len += len(output_text)
-        if metrics['reward'] == 1.0: # 答案正确
-            correct_response_count += 1
-            correct_response_len += len(output_text)
-        else:
-            incorrect_response_count += 1
-            incorrect_response_len += len(output_text)
-
-        # 计算reponse中token的平均困惑度
-
-        log_item = {
-            "prompt": prompt,
-            "generation": output_text,
-            "ground_truth": ground_truth[i],
-            "reward information": metrics,
-            "mean_token_entropy": mean_token_entroy
-        }
-        log_item_list.append(log_item)
-
-    average_response_len = total_response_len / (correct_response_count + incorrect_response_count)
-    average_correct_response_len = correct_response_len / correct_response_count if correct_response_count > 0 else 0
-    average_incorrect_response_len = incorrect_response_len / incorrect_response_count if incorrect_response_count > 0 else 0
-    response_info = {
-        "average_response_len": average_response_len,
-        "average_correct_response_len": average_correct_response_len,
-        "average_incorrect_response_len": average_incorrect_response_len
-    }
-
-    output_file = os.path.join(args.log_dir, f"num_entries_{args.num_entries}_epoch_{epoch_iter}_generations.jsonl")
-    with open(output_file, "w") as f:
-        for item in log_item_list:
-            f.write(json.dumps(item, ensure_ascii=False) + "\n")
-        # 写入response_info
-        f.write(json.dumps(response_info, ensure_ascii=False) + "\n")
+    log_file = os.path.join(args.log_dir, f'generations_step_{train_step}.jsonl')
+    with open(log_file, 'w') as f:
+        for i in range(len(prompts)):
+            reward = r1_zero_reward_fn(response[i], ground_truth[i])
+            log_item = {
+                "prompt": prompts[i],       
+                "generation": response[i],
+                "ground_truth": ground_truth[i],
+                "reward": reward
+            }
+            f.write(json.dumps(log_item) + '\n')
     
+def sample_questions(data_path, n_prompts_per_rollout_batch):
+    sft_data = load_sft_data(data_path=data_path)
+    # 随机采样 args.batch_size 条数据
+    sample_sft_data = random.sample(sft_data, n_prompts_per_rollout_batch)
+    return sample_sft_data
+
+
+def sample_responses(
+    vllm_model: LLM,
+    prompts: List[str],
+    ground_truth: List[str],
+    sampling_params: SamplingParams,
+) -> Tuple[List[str], List[str], List[str]]:
+    outputs = vllm_model.generate(prompts=prompts, sampling_params=sampling_params, use_tqdm=True)
+    repeated_prompts = []
+    rollout_responses = []
+    repeated_ground_truths = []
+    for i, output in enumerate(outputs):
+        # 对于每个prompts，可能会有多个采样结果（如果 sampling_params.n > 1），所以需要遍历每个生成的结果
+        for j in range(sampling_params.n):
+            repeated_prompts.append(prompts[i])
+            response_text = output.outputs[j].text
+            rollout_responses.append(response_text)
+            repeated_ground_truths.append(ground_truth[i])
+
+    return repeated_prompts, rollout_responses, repeated_ground_truths
+
+def set_global_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
+
+    # cuDNN 算法选择在不同运行中可能不同，这里固定为可复现设置。
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+
 
 if __name__ == '__main__':
     model = AutoModelForCausalLM.from_pretrained(
